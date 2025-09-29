@@ -1,0 +1,337 @@
+```{r}
+# Loading Taroni et al R scripts
+source("multi-plier/util/plier_util.R")
+source(file.path("multi-plier", "util", "test_LV_differences.R"))
+```
+
+```{r}
+# loading the pretrained PLIER model by taroni
+recount.file <- file.path("multi-plier", "data", "recount2_PLIER_data", 
+                          "recount_PLIER_model.RDS")
+recount.plier <- readRDS(recount.file)
+
+harill_matrix <- readRDS("data/final_plier_input.rds")
+
+# The core function for multiPLIER; the pre-trained plier model and its
+# frozen variables become the latent space for the harill_matrix
+# to be projected onto
+harill_project <- GetNewDataB(exprs.mat = harill_matrix,
+                            plier.model = plier.results)
+```
+
+```{r}
+library(PLIER)
+```
+
+```{r}
+# exploring 
+# checking if B matrix can be subsetted like Basili run
+
+og_b <- plier_results$B
+head(plier_results$B)
+head(harill_project)
+
+identical(colnames(og_b), colnames(harill_project))
+
+# if they are identical, then subsetting of chem names and doses are also identical.
+```
+
+```{r}
+#reading in metadata from PLIER (Basili) run
+
+metadata <- readRDS("data/metadata_only.rds")
+```
+
+```{r}
+LV_by_chem_multi <- list()
+
+# Finds all sample names in metadata (found in rows for metadata) for which the col chem_name = the current chem and stores them in
+# chem_samples.
+for (chem in chems) {
+  chem_samples <- metadata |> 
+    dplyr::filter(chem_name == chem) |>
+    rownames()
+
+  # Subsetting harill_project (for which rows=LVs, cols=sample IDs) with chem_samples (sample names corresponding to the current iteration's chemical) and storing them as a df in the LV_by_chem_multi list.
+  LV_by_chem_multi[[chem]] <- as.data.frame((harill_project[, chem_samples]))
+}
+```
+
+
+```{r}
+# Same code to change colnames to conc_uM as Basili recreate
+
+LV_by_chem_multi <- lapply(LV_by_chem_multi, function(df) {
+  common_samples <- match(colnames(df), rownames(metadata))
+  conc_subset <- metadata[common_samples, "conc_uM"]
+  colnames(df) <- conc_subset
+  df
+})
+```
+
+```{r}
+# Get sample IDs where chem_name is "DMSO"
+
+dmso_samples <- metadata |>
+  dplyr::filter(chem_name == "DMSO") |>
+  rownames()
+
+# Extract cols corresponding to DMSO
+dmso_LVs <- as.data.frame(harill_project[, dmso_samples])
+
+# for each LV (in row), calculate sd and median across DMSO samples
+dmso_LVs$sd <- apply(dmso_LVs, 1, sd)
+dmso_LVs$med <- apply(dmso_LVs, 1, median)
+
+head(dmso_LVs)
+
+# Take only the sd and median columns and calculate cutoff that is 2 * sd
+dmso <- dmso_LVs[, (ncol(dmso_LVs)-1):ncol(dmso_LVs)]
+dmso$cutoff <- dmso$sd * 2
+
+# reorder the columns for better presentation
+dmso <- dmso[, c(1,3,2)]
+head(dmso)
+```
+
+```{r}
+library(tcplfit2)
+
+results_multi <- list()
+
+# For each chemical in LV_by_chem, extract the corresponding df (rows = LVs, cols =samples)
+for (chem in names(LV_by_chem_multi)) {
+  df <- LV_by_chem_multi[[chem]]
+  lvs_in_df <- rownames(df)
+  
+  # For each Lv in the current chem's matrix
+  for (lv in lvs_in_df) {
+    # Extract conc values from col names (previously converted to conc_uM)
+    # and extract LV responses across these concentrations
+   conc <- as.numeric(colnames(df))
+   resp <- as.numeric(df[lv,]) # extract by-row values, where "lv" is the current row
+   
+   # tcplfit function modified to build from current iteration's med and resp
+   # The current LV's corresponding median, sd and cutoff from the dmso vector are used
+   row <- list(conc=conc, resp=resp, bmed=dmso[lv,"med"], onesd=dmso[lv,"sd"], cutoff=dmso[lv,"cutoff"], name=paste0(chem, "_", lv))
+   
+   result_multi <- concRespCore(row, fitmodels = c("cnst", "hill", "gnls", "poly1", "poly2", "pow", "exp2", "exp3", "exp4", "exp5"),
+      conthits = TRUE
+    )
+  
+   # store result inside list
+    results_multi[[chem]][[lv]] <- result_multi
+  }
+}
+```
+
+```{r}
+# saveRDS(results_multi, "data/results_multi.rds")
+# saveRDS(result_multi, "data/result_multi.rds")
+```
+
+```{r}
+results_multi <- readRDS("data/results_multi.rds")
+```
+
+```{r}
+plots <- list()
+
+# seq_along necessary to extract indices, not the elements
+# i = current chemical index in results
+# j = current LV index within the current chem
+
+for (i in seq_along(results_multi)) {
+  chem_name <- names(results_multi)[i]
+  
+  for (j in seq_along(results_multi[[i]])) {
+    lv_label <- names(results_multi[[i]])[j]
+    
+    lv_number <- sub(".*LV\\s*([0-9]+).*", "\\1", lv_label)
+    
+    plot_name <- paste0(chem_name, "_LV", lv_number)
+
+    # Some entries in results were incompatible with tcplfit in the PLIER run (e.g. "Error in seq.default(from = min(conc), to = max(conc), length = 100) so keepint try here just in case: 
+  # 'from' must be a finite number") which caused concRespPlot2 to halt altogether. Wrapping in try allowed for function to continue
+    # and for valid graphs to be generated.
+    plot <- try({
+      p <- concRespPlot2(results_multi[[i]][[j]], log_conc = TRUE)
+      p + ggplot2::ggtitle(paste(chem_name, "|", lv_label))
+    })
+    
+    plots[[plot_name]] <- plot
+  }
+}
+```
+
+```{r}
+
+# saves plots
+# plots[[1]]
+# saveRDS(plots, "plots_multi.rds")
+```
+
+```{r}
+library(ggplot2)
+
+# Saving 
+for (i in names(plots)) {
+  try ({
+  ggsave(
+    filename = paste0("results/graphs_multi/", i, ".png"),
+    plot = plots[[i]],
+    width = 6,
+    height = 4,
+    dpi = 300
+  )
+
+  })
+  
+ }
+```
+
+
+```{r}
+library(dplyr)
+
+activeLVs_multi <- list()
+
+# for every chemical in results_multi (list of nested dfs)
+for (i in names(results_multi)) {
+  chem_current <- results_multi[[i]]
+  # for every LV (df in current chem), save the df
+  for (lv_current in names(chem_current)) {
+    df <- chem_current[[lv_current]][, c("cutoff","bmdl","bmdu","hitcall","bmd","fit_method")]
+    # extracts name col (e.g. Reserpine_1, PATHWAY) from the current df                                                                   
+    lv_name <- chem_current[[lv_current]]$name[1]
+    # split at comma Rserpine_1,PATHWAY -> Reserpine_1 and PATHWAY
+    split_first <- strsplit(lv_name, ",")[[1]][1]
+    # splitting the treatment from the LV number e.g. Reserpine_1 -> Reserpine and 1
+    split_second <- strsplit(split_first, "_")[[1]]
+    # saving the treatment name and LV number
+    treat <- split_second[1]
+    lv <- split_second[2]
+    # saving the above in separate cols
+    df$treat <- treat
+    df$lv <- lv
+    
+    activeLVs_multi[[length(activeLVs_multi)+1]] <- df
+  }
+}
+
+activeLVs_multi <- bind_rows(activeLVs_multi) %>%
+  mutate(
+    hitcall = as.numeric(hitcall),
+    bmd = as.numeric(bmd),
+    lv = as.integer(lv),          
+    treat = as.character(treat)
+  )
+
+activeLVs_multi_final <- activeLVs_multi %>% filter(hitcall > 0.9)
+
+
+```
+
+
+```{r, fig.width=8, fig.asp=0.4, dpi=300}
+
+# Plotting graph displaying active LVs per chem as in the PLIER run
+# graph was not saved in folder; was taken directly from the console
+
+library(dplyr)
+library(ggplot2)
+library(ggtext)
+
+treat_counts <- activeLVs_final_multi %>%
+  count(treat, name = "num_LVs")
+
+treat_counts$treat[treat_counts$treat == "Amiodarone hydrochloride"] <- "Amiodarone HCl"
+treat_counts$treat[treat_counts$treat == "Clomiphene citrate (1:1)"] <- "Clomiphene citrate"
+
+treat_counts <- treat_counts %>%
+  mutate(treat_label = ifelse(treat %in% c("Ziram", "Thiram", "Cycloheximide"),
+                              paste0("<b>", treat, "</b>"),
+                              treat))
+
+ggplot(treat_counts, aes(x = reorder(treat_label, -num_LVs), y = num_LVs)) +
+  geom_bar(stat = "identity", fill = "steelblue") +
+  labs(
+    title = NULL,
+    x = NULL,
+    y = "Number of Active LVs"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_markdown(angle = 45, hjust = 1),
+    legend.position = "none"
+  )
+
+```
+
+```{r}
+
+# Loading in activeLVs_final from Basili run
+activeLVs_final <- readRDS("results/activeLVs.rds")
+result_basili <- readRDS("results/basili_top.rds")
+
+```
+
+
+```{r}
+# Finding top 10 chemicals with active LVs based on frequency of LVs which are
+# classed as active per chem treatment
+
+top10_chems <- activeLVs_final_multi %>%
+  count(treat, sort = TRUE) %>%
+  slice_head(n = 10) %>%
+  rename(freq = n)
+
+# subset activeLVs_final by only those chems
+result_multi <- activeLVs_final_multi %>%
+  inner_join(top10_chems, by = "treat") %>% # keep only rows in activeLVs_final if also exists in top10_chems
+  select(treat, lv, bmd, freq) %>% # columns to display
+  arrange(desc(freq), treat, lv)
+
+result_multi
+
+```
+
+```{r}
+options(scipen=999) # remove scientific notation
+
+library(dplyr)
+
+# per chem min bmd from PLIER run
+plier_min <- result_basili %>%
+  group_by(treat) %>%
+  summarise(min_bmd = min(bmd, na.rm = TRUE))
+
+# per chem min bmd from multiPLIER run
+multiplier_min <- result_multi %>%
+  group_by(treat) %>%
+  summarise(min_bmd = min(bmd, na.rm = TRUE))
+
+# join on shared chems
+common_chems <- inner_join(plier_min, multiplier_min, by = "treat", suffix = c("_plier", "_multiplier"))
+
+common_chems
+
+```
+
+```{r}
+
+# label which method gave loweer bmd
+common_chems <- common_chems %>%
+  # mutate adds column
+  # case_when decides what to fill in column row by row
+  mutate("more sensitive" = case_when(
+    min_bmd_plier < min_bmd_multiplier ~ "PLIER",
+    min_bmd_plier > min_bmd_multiplier ~ "MultiPLIER",
+    TRUE ~ "Equal"
+  ))
+
+common_chems
+
+write.csv(common_chems, "results/common_chems.csv")
+
+```
